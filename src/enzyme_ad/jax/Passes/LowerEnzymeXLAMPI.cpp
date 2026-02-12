@@ -1274,8 +1274,14 @@ struct MPIWaitallOpLowering : public OpRewritePattern<enzymexla::MPIWaitallOp> {
       auto llvmVoidType = LLVM::LLVMVoidType::get(context);
 
       auto i32Type = IntegerType::get(context, 32);
+      auto i8Type = IntegerType::get(context, 8);
 
       std::string mpiFunctionName = "MPI_Waitall";
+      std::string printfFunctionName = "printf";
+      std::string waitallCountFormatSymbol = "enzymexla_mpi_waitall_count_fmt";
+      std::string waitallCountFormat = "MPI_Waitall count: %d\n";
+      auto printfType = LLVM::LLVMFunctionType::get(i32Type, {llvmPtrType},
+                                                    /*isVarArg=*/true);
 
       // Generate the enzymexla_wrapper LLVM function body
       std::string wrapperFunctionName = "enzymexla_wrapper_" + mpiFunctionName;
@@ -1317,6 +1323,14 @@ struct MPIWaitallOpLowering : public OpRewritePattern<enzymexla::MPIWaitallOp> {
         Value count =
             rewriter.create<LLVM::LoadOp>(op.getLoc(), i32Type, countPtr);
 
+        // Debug print of count.
+        Value formatStrPtr = rewriter.create<LLVM::AddressOfOp>(
+            op.getLoc(), llvmPtrType, waitallCountFormatSymbol);
+        rewriter.create<LLVM::CallOp>(
+            op.getLoc(), printfType,
+            SymbolRefAttr::get(context, printfFunctionName),
+            ValueRange{formatStrPtr, count});
+
         // Allocate a count x !llvm.array<6 x i32> for the array of statuses
         // Size of status is implem dependendent, 6 should cover the max
         auto arrayType = LLVM::LLVMArrayType::get(i32Type, 6);
@@ -1346,6 +1360,30 @@ struct MPIWaitallOpLowering : public OpRewritePattern<enzymexla::MPIWaitallOp> {
         rewriter.create<LLVM::LLVMFuncOp>(op.getLoc(), mpiFunctionName,
                                           funcType, LLVM::Linkage::External);
       }
+
+      // Insert printf declaration if not already present.
+      if (!moduleOp.lookupSymbol<LLVM::LLVMFuncOp>(printfFunctionName)) {
+        OpBuilder::InsertionGuard guard(rewriter);
+        rewriter.setInsertionPointToStart(moduleOp.getBody());
+
+        rewriter.create<LLVM::LLVMFuncOp>(op.getLoc(), printfFunctionName,
+                                          printfType, LLVM::Linkage::External);
+      }
+
+      // Insert format string global for printing count if not already present.
+      if (!moduleOp.lookupSymbol<LLVM::GlobalOp>(waitallCountFormatSymbol)) {
+        OpBuilder::InsertionGuard guard(rewriter);
+        rewriter.setInsertionPointToStart(moduleOp.getBody());
+
+        auto formatType = LLVM::LLVMArrayType::get(
+            i8Type, waitallCountFormat.size() + 1);
+        rewriter.create<LLVM::GlobalOp>(
+            op.getLoc(), formatType,
+            /*isConstant=*/true, LLVM::Linkage::Internal,
+            waitallCountFormatSymbol,
+            rewriter.getStringAttr(waitallCountFormat + '\0'));
+      }
+
 
       // Get all orinigal op operands
       auto opOperands = op.getOperands();
