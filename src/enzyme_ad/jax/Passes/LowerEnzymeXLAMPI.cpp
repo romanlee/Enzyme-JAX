@@ -1274,12 +1274,22 @@ struct MPIWaitallOpLowering : public OpRewritePattern<enzymexla::MPIWaitallOp> {
       auto llvmVoidType = LLVM::LLVMVoidType::get(context);
 
       auto i32Type = IntegerType::get(context, 32);
+      auto i64Type = IntegerType::get(context, 64);
       auto i8Type = IntegerType::get(context, 8);
 
       std::string mpiFunctionName = "MPI_Waitall";
       std::string printfFunctionName = "printf";
-      std::string waitallCountFormatSymbol = "enzymexla_mpi_waitall_count_fmt";
-      std::string waitallCountFormat = "MPI_Waitall count: %d\n";
+      std::string waitallBeforeFormatSymbol =
+          "enzymexla_mpi_waitall_before_fmt";
+      std::string waitallBeforeFormat =
+          "MPI_Waitall BEFORE: count=%d requestPtr=%p\n";
+      std::string waitallAfterFormatSymbol = "enzymexla_mpi_waitall_after_fmt";
+      std::string waitallAfterFormat =
+          "MPI_Waitall AFTER: count=%d requestPtr=%p\n";
+      std::string waitallRequestElemFormatSymbol =
+          "enzymexla_mpi_waitall_reqelem_fmt";
+      std::string waitallRequestElemFormat =
+          "  request[%d]=0x%016llx bytes=%02x %02x %02x %02x %02x %02x %02x %02x\n";
       auto printfType = LLVM::LLVMFunctionType::get(i32Type, {llvmPtrType},
                                                     /*isVarArg=*/true);
 
@@ -1323,13 +1333,100 @@ struct MPIWaitallOpLowering : public OpRewritePattern<enzymexla::MPIWaitallOp> {
         Value count =
             rewriter.create<LLVM::LoadOp>(op.getLoc(), i32Type, countPtr);
 
-        // Debug print of count.
-        Value formatStrPtr = rewriter.create<LLVM::AddressOfOp>(
-            op.getLoc(), llvmPtrType, waitallCountFormatSymbol);
-        rewriter.create<LLVM::CallOp>(
-            op.getLoc(), printfType,
-            SymbolRefAttr::get(context, printfFunctionName),
-            ValueRange{formatStrPtr, count});
+        // Emit a debug dump of request storage for one phase (before/after
+        // MPI_Waitall): base pointer, then one line per request slot.
+        auto emitRequestDump = [&](const std::string &phaseFormatSymbol) {
+          Value phaseFormatStrPtr = rewriter.create<LLVM::AddressOfOp>(
+              op.getLoc(), llvmPtrType, phaseFormatSymbol);
+          Value reqElemFormatStrPtr = rewriter.create<LLVM::AddressOfOp>(
+              op.getLoc(), llvmPtrType, waitallRequestElemFormatSymbol);
+
+          rewriter.create<LLVM::CallOp>(
+              op.getLoc(), printfType,
+              SymbolRefAttr::get(context, printfFunctionName),
+              ValueRange{phaseFormatStrPtr, count, requestPtr});
+
+          Value zero =
+              rewriter.create<LLVM::ConstantOp>(op.getLoc(), i32Type,
+                                                rewriter.getI32IntegerAttr(0));
+          Value one =
+              rewriter.create<LLVM::ConstantOp>(op.getLoc(), i32Type,
+                                                rewriter.getI32IntegerAttr(1));
+          Value idxPtr =
+              rewriter.create<LLVM::AllocaOp>(op.getLoc(), llvmPtrType, i32Type,
+                                              one);
+          rewriter.create<LLVM::StoreOp>(op.getLoc(), zero, idxPtr);
+          // createBlock updates the insertion point; remember where to place
+          // the initial branch into the loop.
+          Block *preLoop = rewriter.getInsertionBlock();
+
+          Block *loopCond = rewriter.createBlock(&wrapperFunc.getBody());
+          Block *loopBody = rewriter.createBlock(&wrapperFunc.getBody());
+          Block *afterLoop = rewriter.createBlock(&wrapperFunc.getBody());
+
+          rewriter.setInsertionPointToEnd(preLoop);
+          rewriter.create<LLVM::BrOp>(op.getLoc(), ValueRange{}, loopCond);
+
+          rewriter.setInsertionPointToStart(loopCond);
+          Value idx =
+              rewriter.create<LLVM::LoadOp>(op.getLoc(), i32Type, idxPtr);
+          Value inBounds = rewriter.create<LLVM::ICmpOp>(
+              op.getLoc(), LLVM::ICmpPredicate::slt, idx, count);
+          rewriter.create<LLVM::CondBrOp>(op.getLoc(), inBounds, loopBody,
+                                          ValueRange{}, afterLoop,
+                                          ValueRange{});
+
+          rewriter.setInsertionPointToStart(loopBody);
+          Value idxBody =
+              rewriter.create<LLVM::LoadOp>(op.getLoc(), i32Type, idxPtr);
+          Value idx64 =
+              rewriter.create<LLVM::SExtOp>(op.getLoc(), i64Type, idxBody);
+          // Debug assumption: request buffer is laid out as 64-bit elements.
+          // This is intentionally explicit so ABI mismatches are visible.
+          Value reqElemPtr = LLVM::GEPOp::create(
+              rewriter, op.getLoc(), llvmPtrType, i64Type, requestPtr,
+              ArrayRef<LLVM::GEPArg>{idx64});
+          Value reqElem =
+              rewriter.create<LLVM::LoadOp>(op.getLoc(), i64Type, reqElemPtr);
+
+          auto loadByteAsI32 = [&](int64_t byteOffset) -> Value {
+            // Read raw bytes from the current slot to help diagnose layout
+            // differences (size/stride/representation) across MPI ABIs.
+            Value off = rewriter.create<LLVM::ConstantOp>(
+                op.getLoc(), i64Type, rewriter.getI64IntegerAttr(byteOffset));
+            Value bytePtr = LLVM::GEPOp::create(
+                rewriter, op.getLoc(), llvmPtrType, i8Type, reqElemPtr,
+                ArrayRef<LLVM::GEPArg>{off});
+            Value byte = rewriter.create<LLVM::LoadOp>(op.getLoc(), i8Type,
+                                                       bytePtr);
+            return rewriter.create<LLVM::ZExtOp>(op.getLoc(), i32Type, byte);
+          };
+
+          Value b0 = loadByteAsI32(0);
+          Value b1 = loadByteAsI32(1);
+          Value b2 = loadByteAsI32(2);
+          Value b3 = loadByteAsI32(3);
+          Value b4 = loadByteAsI32(4);
+          Value b5 = loadByteAsI32(5);
+          Value b6 = loadByteAsI32(6);
+          Value b7 = loadByteAsI32(7);
+
+          rewriter.create<LLVM::CallOp>(
+              op.getLoc(), printfType,
+              SymbolRefAttr::get(context, printfFunctionName),
+              ValueRange{reqElemFormatStrPtr, idxBody, reqElem, b0, b1, b2, b3,
+                         b4, b5, b6, b7});
+
+          Value idxNext =
+              rewriter.create<LLVM::AddOp>(op.getLoc(), i32Type, idxBody, one);
+          rewriter.create<LLVM::StoreOp>(op.getLoc(), idxNext, idxPtr);
+          rewriter.create<LLVM::BrOp>(op.getLoc(), ValueRange{}, loopCond);
+
+          rewriter.setInsertionPointToStart(afterLoop);
+        };
+
+        // Snapshot request storage before MPI_Waitall mutates/completes it.
+        emitRequestDump(waitallBeforeFormatSymbol);
 
         // Allocate a count x !llvm.array<6 x i32> for the array of statuses
         // Size of status is implem dependendent, 6 should cover the max
@@ -1345,6 +1442,9 @@ struct MPIWaitallOpLowering : public OpRewritePattern<enzymexla::MPIWaitallOp> {
             op.getLoc(), TypeRange{i32Type},
             SymbolRefAttr::get(context, mpiFunctionName),
             ValueRange{count, requestPtr, statusPtr});
+
+        // Snapshot request storage after MPI_Waitall for before/after compare.
+        emitRequestDump(waitallAfterFormatSymbol);
 
         rewriter.create<LLVM::ReturnOp>(op.getLoc(), ValueRange{});
       }
@@ -1370,18 +1470,44 @@ struct MPIWaitallOpLowering : public OpRewritePattern<enzymexla::MPIWaitallOp> {
                                           printfType, LLVM::Linkage::External);
       }
 
-      // Insert format string global for printing count if not already present.
-      if (!moduleOp.lookupSymbol<LLVM::GlobalOp>(waitallCountFormatSymbol)) {
+      if (!moduleOp.lookupSymbol<LLVM::GlobalOp>(waitallBeforeFormatSymbol)) {
         OpBuilder::InsertionGuard guard(rewriter);
         rewriter.setInsertionPointToStart(moduleOp.getBody());
 
         auto formatType = LLVM::LLVMArrayType::get(
-            i8Type, waitallCountFormat.size() + 1);
+            i8Type, waitallBeforeFormat.size() + 1);
         rewriter.create<LLVM::GlobalOp>(
             op.getLoc(), formatType,
             /*isConstant=*/true, LLVM::Linkage::Internal,
-            waitallCountFormatSymbol,
-            rewriter.getStringAttr(waitallCountFormat + '\0'));
+            waitallBeforeFormatSymbol,
+            rewriter.getStringAttr(waitallBeforeFormat + '\0'));
+      }
+
+      if (!moduleOp.lookupSymbol<LLVM::GlobalOp>(waitallAfterFormatSymbol)) {
+        OpBuilder::InsertionGuard guard(rewriter);
+        rewriter.setInsertionPointToStart(moduleOp.getBody());
+
+        auto formatType = LLVM::LLVMArrayType::get(
+            i8Type, waitallAfterFormat.size() + 1);
+        rewriter.create<LLVM::GlobalOp>(
+            op.getLoc(), formatType,
+            /*isConstant=*/true, LLVM::Linkage::Internal,
+            waitallAfterFormatSymbol,
+            rewriter.getStringAttr(waitallAfterFormat + '\0'));
+      }
+
+      if (!moduleOp.lookupSymbol<LLVM::GlobalOp>(
+              waitallRequestElemFormatSymbol)) {
+        OpBuilder::InsertionGuard guard(rewriter);
+        rewriter.setInsertionPointToStart(moduleOp.getBody());
+
+        auto formatType = LLVM::LLVMArrayType::get(
+            i8Type, waitallRequestElemFormat.size() + 1);
+        rewriter.create<LLVM::GlobalOp>(
+            op.getLoc(), formatType,
+            /*isConstant=*/true, LLVM::Linkage::Internal,
+            waitallRequestElemFormatSymbol,
+            rewriter.getStringAttr(waitallRequestElemFormat + '\0'));
       }
 
 
