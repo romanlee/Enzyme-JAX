@@ -1287,7 +1287,7 @@ struct MPIWaitallOpLowering : public OpRewritePattern<enzymexla::MPIWaitallOp> {
       std::string waitallRequestElemFormatSymbol =
           "enzymexla_mpi_waitall_reqelem_fmt";
       std::string waitallRequestElemFormat =
-          "  request[%d]=0x%016llx bytes=%02x %02x %02x %02x %02x %02x %02x %02x\n";
+          "  request[%d]=0x%08x bytes=%02x %02x %02x %02x\n";
       auto printfType = LLVM::LLVMFunctionType::get(i32Type, {llvmPtrType},
                                                     /*isVarArg=*/true);
 
@@ -1377,15 +1377,13 @@ struct MPIWaitallOpLowering : public OpRewritePattern<enzymexla::MPIWaitallOp> {
           rewriter.setInsertionPointToStart(loopBody);
           Value idxBody =
               rewriter.create<LLVM::LoadOp>(op.getLoc(), i32Type, idxPtr);
-          Value idx64 =
-              rewriter.create<LLVM::SExtOp>(op.getLoc(), i64Type, idxBody);
-          // Debug assumption: request buffer is laid out as 64-bit elements.
+          // Debug assumption: request buffer is laid out as 32-bit elements.
           // This is intentionally explicit so ABI mismatches are visible.
           Value reqElemPtr = LLVM::GEPOp::create(
-              rewriter, op.getLoc(), llvmPtrType, i64Type, requestPtr,
-              ArrayRef<LLVM::GEPArg>{idx64});
+              rewriter, op.getLoc(), llvmPtrType, i32Type, requestPtr,
+              ArrayRef<LLVM::GEPArg>{idxBody});
           Value reqElem =
-              rewriter.create<LLVM::LoadOp>(op.getLoc(), i64Type, reqElemPtr);
+              rewriter.create<LLVM::LoadOp>(op.getLoc(), i32Type, reqElemPtr);
 
           auto loadByteAsI32 = [&](int64_t byteOffset) -> Value {
             // Read raw bytes from the current slot to help diagnose layout
@@ -1404,16 +1402,12 @@ struct MPIWaitallOpLowering : public OpRewritePattern<enzymexla::MPIWaitallOp> {
           Value b1 = loadByteAsI32(1);
           Value b2 = loadByteAsI32(2);
           Value b3 = loadByteAsI32(3);
-          Value b4 = loadByteAsI32(4);
-          Value b5 = loadByteAsI32(5);
-          Value b6 = loadByteAsI32(6);
-          Value b7 = loadByteAsI32(7);
 
           rewriter.create<LLVM::CallOp>(
               op.getLoc(), printfType,
               SymbolRefAttr::get(context, printfFunctionName),
-              ValueRange{reqElemFormatStrPtr, idxBody, reqElem, b0, b1, b2, b3,
-                         b4, b5, b6, b7});
+              ValueRange{reqElemFormatStrPtr, idxBody, reqElem, b0, b1, b2,
+                         b3});
 
           Value idxNext =
               rewriter.create<LLVM::AddOp>(op.getLoc(), i32Type, idxBody, one);
